@@ -44,6 +44,8 @@ expectType<void>(await hnsw.writeIndexSync('tmp'));
 expectType<void>(await hnsw.resizeIndex(5));
 expectType<void>(hnsw.addPoint([1, 2], 0));
 expectType<void>(hnsw.addPoint([3, 4], 1, true));
+expectType<boolean>(await hnsw.addPoints(new Float32Array([1, 2, 3, 4]), new Uint32Array([0, 1])));
+expectType<boolean>(await hnsw.addPoints(new Float32Array([1, 2]), new Uint32Array([0]), true, 2));
 expectType<void>(hnsw.markDelete(1));
 expectType<void>(hnsw.unmarkDelete(1));
 expectType<SearchResult>(hnsw.searchKnn([1, 1], 1));
