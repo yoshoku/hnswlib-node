@@ -314,6 +314,14 @@ describe('HierarchicalNSW', () => {
       }).toThrow('Invalid the fourth argument type, must be a number.')
     })
 
+    it('throws an error if given a negative, fractional, or NaN number of threads', () => {
+      for (const numThreads of [-1, 2.5, Number.NaN]) {
+        expect(() => {
+          index.addPoints(new Float32Array([1, 2, 3]), new Uint32Array([0]), false, numThreads)
+        }).toThrow('Invalid the number of threads, must be a non-negative integer.')
+      }
+    })
+
     it('throws an error if called before the index is initialized', () => {
       expect(() => {
         index.addPoints(new Float32Array([1, 2, 3]), new Uint32Array([0]))

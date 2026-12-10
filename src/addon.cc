@@ -25,6 +25,7 @@
 #include <new>
 #include <numeric>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -796,7 +797,8 @@ public:
     }
 
     const size_t n_points = labels_.size();
-    size_t n_threads = num_threads_ > 0 ? num_threads_ : std::thread::hardware_concurrency();
+    const size_t n_hw_threads = std::max<unsigned int>(1, std::thread::hardware_concurrency());
+    size_t n_threads = num_threads_ > 0 ? std::min<size_t>(num_threads_, n_hw_threads) : n_hw_threads;
     n_threads = std::max<size_t>(1, std::min(n_threads, n_points));
 
     std::atomic<size_t> next(0);
@@ -826,7 +828,12 @@ public:
     } else {
       std::vector<std::thread> threads;
       threads.reserve(n_threads);
-      for (size_t t = 0; t < n_threads; t++) threads.emplace_back(add_points);
+      try {
+        for (size_t t = 0; t < n_threads; t++) threads.emplace_back(add_points);
+      } catch (const std::system_error&) {
+        // Thread creation failed: continue with the threads that were started.
+        if (threads.empty()) add_points();
+      }
       for (std::thread& thread : threads) thread.join();
     }
 
@@ -1262,6 +1269,13 @@ private:
     if (!info[3].IsUndefined() && !info[3].IsNumber()) {
       Napi::TypeError::New(env, "Invalid the fourth argument type, must be a number.").ThrowAsJavaScriptException();
       return env.Null();
+    }
+    if (!info[3].IsUndefined()) {
+      const double n = info[3].As<Napi::Number>().DoubleValue();
+      if (!(n >= 0) || n != std::floor(n)) {
+        Napi::RangeError::New(env, "Invalid the number of threads, must be a non-negative integer.").ThrowAsJavaScriptException();
+        return env.Null();
+      }
     }
 
     if (index_ == nullptr) {
