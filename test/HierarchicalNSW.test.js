@@ -281,6 +281,110 @@ describe('HierarchicalNSW', () => {
     })
   })
 
+  describe('#addPoints', () => {
+    const index = new HierarchicalNSW('l2', 3)
+
+    it('throws an error if no arguments are given', () => {
+      expect(() => {
+        index.addPoints()
+      }).toThrow('Expected 2-4 arguments, but got 0.')
+    })
+
+    it('throws an error if given a non-Float32Array object to first argument', () => {
+      expect(() => {
+        index.addPoints([1, 2, 3], new Uint32Array([0]))
+      }).toThrow('Invalid the first argument type, must be a Float32Array.')
+    })
+
+    it('throws an error if given a non-Uint32Array object to second argument', () => {
+      expect(() => {
+        index.addPoints(new Float32Array([1, 2, 3]), [0])
+      }).toThrow('Invalid the second argument type, must be an Uint32Array.')
+    })
+
+    it('throws an error if given a non-Boolean object to third argument', () => {
+      expect(() => {
+        index.addPoints(new Float32Array([1, 2, 3]), new Uint32Array([0]), 'false')
+      }).toThrow('Invalid the third argument type, must be a boolean.')
+    })
+
+    it('throws an error if given a non-Number object to fourth argument', () => {
+      expect(() => {
+        index.addPoints(new Float32Array([1, 2, 3]), new Uint32Array([0]), false, '2')
+      }).toThrow('Invalid the fourth argument type, must be a number.')
+    })
+
+    it('throws an error if given a negative, fractional, or NaN number of threads', () => {
+      for (const numThreads of [-1, 2.5, Number.NaN]) {
+        expect(() => {
+          index.addPoints(new Float32Array([1, 2, 3]), new Uint32Array([0]), false, numThreads)
+        }).toThrow('Invalid the number of threads, must be a non-negative integer.')
+      }
+    })
+
+    it('throws an error if called before the index is initialized', () => {
+      expect(() => {
+        index.addPoints(new Float32Array([1, 2, 3]), new Uint32Array([0]))
+      }).toThrow('Search index has not been initialized, call `initIndex` in advance.')
+    })
+
+    it('throws an error if given an array with a length different from the number of labels times dimensions', () => {
+      index.initIndex(2)
+      expect(() => {
+        index.addPoints(new Float32Array([1, 2, 3, 4, 5]), new Uint32Array([0, 1]))
+      }).toThrow('Invalid the given array length (expected 6, but got 5).')
+    })
+
+    it('rejects if more elements are added than the maximum number of elements', async () => {
+      index.initIndex(2)
+      await expect(
+        index.addPoints(new Float32Array([1, 2, 3, 4, 5, 6, 7, 8, 9]), new Uint32Array([0, 1, 2]), false, 1)
+      ).rejects.toThrow(/Hnswlib Error/)
+    })
+
+    it('adds the datum points in parallel', async () => {
+      const numPoints = 200
+      const points = new Float32Array(numPoints * 3)
+      for (let i = 0; i < points.length; i++) points[i] = (i * 7919) % 101
+      const labels = Uint32Array.from({ length: numPoints }, (_, i) => i)
+      index.initIndex(numPoints)
+      expect(await index.addPoints(points, labels, false, 4)).toBeTruthy()
+      expect(index.getCurrentCount()).toBe(numPoints)
+      expect(index.getIdsList().sort((a, b) => a - b)).toEqual(Array.from(labels))
+      for (let i = 0; i < numPoints; i += 37) {
+        expect(index.getPoint(i)).toEqual(Array.from(points.subarray(i * 3, (i + 1) * 3)))
+      }
+    })
+
+    it('returns the same search results as addPoint', async () => {
+      const data = [
+        [1, 2, 3],
+        [2, 3, 4],
+        [3, 4, 5],
+        [4, 5, 6]
+      ]
+      const serial = new HierarchicalNSW('cosine', 3)
+      serial.initIndex(4)
+      for (const [i, point] of data.entries()) serial.addPoint(point, i)
+      const batch = new HierarchicalNSW('cosine', 3)
+      batch.initIndex(4)
+      await batch.addPoints(new Float32Array(data.flat()), new Uint32Array([0, 1, 2, 3]))
+      expect(batch.searchKnn([1, 2, 3.1], 4).neighbors).toEqual(serial.searchKnn([1, 2, 3.1], 4).neighbors)
+      expect(batch.getPoint(2)).toEqual(serial.getPoint(2))
+    })
+
+    it('replaces the deleted elements if replaceDeleted is true', async () => {
+      const replacing = new HierarchicalNSW('l2', 3)
+      replacing.initIndex({ maxElements: 2, allowReplaceDeleted: true })
+      replacing.addPoint([1, 2, 3], 0)
+      replacing.addPoint([4, 5, 6], 1)
+      replacing.markDelete(0)
+      await replacing.addPoints(new Float32Array([7, 8, 9]), new Uint32Array([2]), true)
+      expect(replacing.getIdsList().sort((a, b) => a - b)).toEqual([1, 2])
+      expect(replacing.getPoint(2)).toEqual([7, 8, 9])
+    })
+  })
+
   describe('#markDelete', () => {
     const index = new HierarchicalNSW('l2', 3)
 

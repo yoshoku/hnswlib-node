@@ -16,12 +16,17 @@
  * limitations under the License.
  */
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <numeric>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 #include <napi.h>
@@ -773,6 +778,87 @@ private:
   hnswlib::HierarchicalNSW<float>** index_;
 };
 
+class AddPointsHierarchicalNSWWorker : public Napi::AsyncWorker {
+public:
+  AddPointsHierarchicalNSWWorker(const Napi::Object& receiver, hnswlib::HierarchicalNSW<float>** index,
+                                 std::vector<float>&& points, std::vector<hnswlib::labeltype>&& labels, uint32_t dim,
+                                 bool normalize, bool replace_deleted, uint32_t num_threads, Napi::Promise::Deferred deferred,
+                                 Napi::Function& callback)
+      : Napi::AsyncWorker(receiver, callback), deferred(deferred), index_(index), points_(std::move(points)),
+        labels_(std::move(labels)), dim_(dim), normalize_(normalize), replace_deleted_(replace_deleted),
+        num_threads_(num_threads) {}
+
+  ~AddPointsHierarchicalNSWWorker() {}
+
+  void Execute() {
+    if (*index_ == nullptr) {
+      SetError("Hnswlib Error: search index is not constructed.");
+      return;
+    }
+
+    const size_t n_points = labels_.size();
+    const size_t n_hw_threads = std::max<unsigned int>(1, std::thread::hardware_concurrency());
+    size_t n_threads = num_threads_ > 0 ? std::min<size_t>(num_threads_, n_hw_threads) : n_hw_threads;
+    n_threads = std::max<size_t>(1, std::min(n_threads, n_points));
+
+    std::atomic<size_t> next(0);
+    std::atomic<bool> failed(false);
+    std::mutex error_lock;
+    std::string error_message;
+
+    auto add_points = [&]() {
+      std::vector<float> vec(dim_, 0.0);
+      while (!failed) {
+        const size_t i = next.fetch_add(1);
+        if (i >= n_points) break;
+        std::copy(points_.begin() + i * dim_, points_.begin() + (i + 1) * dim_, vec.begin());
+        if (normalize_) normalizePoint(vec);
+        try {
+          (*index_)->addPoint(reinterpret_cast<void*>(vec.data()), labels_[i], replace_deleted_);
+        } catch (const std::exception& e) {
+          std::lock_guard<std::mutex> lock(error_lock);
+          if (!failed) error_message = e.what();
+          failed = true;
+        }
+      }
+    };
+
+    if (n_threads == 1) {
+      add_points();
+    } else {
+      std::vector<std::thread> threads;
+      threads.reserve(n_threads);
+      try {
+        for (size_t t = 0; t < n_threads; t++) threads.emplace_back(add_points);
+      } catch (const std::system_error&) {
+        // Thread creation failed: continue with the threads that were started.
+        if (threads.empty()) add_points();
+      }
+      for (std::thread& thread : threads) thread.join();
+    }
+
+    if (failed) SetError("Hnswlib Error: " + error_message);
+  }
+
+  void OnOK() {
+    Napi::HandleScope scope(Env());
+    deferred.Resolve(Napi::Boolean::New(Env(), true));
+  }
+
+  void OnError(const Napi::Error& e) { deferred.Reject(e.Value()); }
+
+  Napi::Promise::Deferred deferred;
+
+private:
+  hnswlib::HierarchicalNSW<float>** index_;
+  std::vector<float> points_;
+  std::vector<hnswlib::labeltype> labels_;
+  uint32_t dim_;
+  bool normalize_;
+  bool replace_deleted_;
+  uint32_t num_threads_;
+};
+
 class HierarchicalNSW : public Napi::ObjectWrap<HierarchicalNSW> {
 public:
   uint32_t dim_;
@@ -836,6 +922,7 @@ public:
       InstanceMethod("writeIndexSync", &HierarchicalNSW::writeIndexSync),
       InstanceMethod("resizeIndex", &HierarchicalNSW::resizeIndex),
       InstanceMethod("addPoint", &HierarchicalNSW::addPoint),
+      InstanceMethod("addPoints", &HierarchicalNSW::addPoints),
       InstanceMethod("markDelete", &HierarchicalNSW::markDelete),
       InstanceMethod("unmarkDelete", &HierarchicalNSW::unmarkDelete),
       InstanceMethod("searchKnn", &HierarchicalNSW::searchKnn),
@@ -1157,6 +1244,69 @@ private:
     }
 
     return env.Null();
+  }
+
+  Napi::Value addPoints(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+
+    if (info.Length() < 2) {
+      Napi::Error::New(env, "Expected 2-4 arguments, but got " + std::to_string(info.Length()) + ".")
+        .ThrowAsJavaScriptException();
+      return env.Null();
+    }
+    if (!info[0].IsTypedArray() || info[0].As<Napi::TypedArray>().TypedArrayType() != napi_float32_array) {
+      Napi::TypeError::New(env, "Invalid the first argument type, must be a Float32Array.").ThrowAsJavaScriptException();
+      return env.Null();
+    }
+    if (!info[1].IsTypedArray() || info[1].As<Napi::TypedArray>().TypedArrayType() != napi_uint32_array) {
+      Napi::TypeError::New(env, "Invalid the second argument type, must be an Uint32Array.").ThrowAsJavaScriptException();
+      return env.Null();
+    }
+    if (!info[2].IsUndefined() && !info[2].IsBoolean()) {
+      Napi::TypeError::New(env, "Invalid the third argument type, must be a boolean.").ThrowAsJavaScriptException();
+      return env.Null();
+    }
+    if (!info[3].IsUndefined() && !info[3].IsNumber()) {
+      Napi::TypeError::New(env, "Invalid the fourth argument type, must be a number.").ThrowAsJavaScriptException();
+      return env.Null();
+    }
+    if (!info[3].IsUndefined()) {
+      const double n = info[3].As<Napi::Number>().DoubleValue();
+      if (!(n >= 0) || n != std::floor(n)) {
+        Napi::RangeError::New(env, "Invalid the number of threads, must be a non-negative integer.").ThrowAsJavaScriptException();
+        return env.Null();
+      }
+    }
+
+    if (index_ == nullptr) {
+      Napi::Error::New(env, "Search index has not been initialized, call `initIndex` in advance.").ThrowAsJavaScriptException();
+      return env.Null();
+    }
+
+    Napi::Float32Array points = info[0].As<Napi::Float32Array>();
+    Napi::Uint32Array labels = info[1].As<Napi::Uint32Array>();
+    const size_t n_points = labels.ElementLength();
+    if (points.ElementLength() != n_points * dim_) {
+      Napi::Error::New(env, "Invalid the given array length (expected " + std::to_string(n_points * dim_) + ", but got " +
+                              std::to_string(points.ElementLength()) + ").")
+        .ThrowAsJavaScriptException();
+      return env.Null();
+    }
+
+    std::vector<float> vecs(points.Data(), points.Data() + points.ElementLength());
+    std::vector<hnswlib::labeltype> idxs(labels.Data(), labels.Data() + n_points);
+    const bool replace_deleted = info[2].IsUndefined() ? false : info[2].As<Napi::Boolean>().Value();
+    const uint32_t num_threads = info[3].IsUndefined() ? 0 : info[3].As<Napi::Number>().Uint32Value();
+
+    Napi::Function callback = Napi::Function::New(env, [](const Napi::CallbackInfo& info) { return info.Env().Undefined(); });
+    Napi::Promise::Deferred deferred = Napi::Promise::Deferred::New(info.Env());
+    AddPointsHierarchicalNSWWorker* worker =
+      new AddPointsHierarchicalNSWWorker(info.This().As<Napi::Object>(), &index_, std::move(vecs), std::move(idxs), dim_,
+                                         normalize_, replace_deleted, num_threads, deferred, callback);
+
+    worker->Queue();
+
+    return worker->deferred.Promise();
   }
 
   Napi::Value markDelete(const Napi::CallbackInfo& info) {
