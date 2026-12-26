@@ -18,54 +18,101 @@ InnerProductDistance(const void *pVect1, const void *pVect2, const void *qty_ptr
     return 1.0f - InnerProduct(pVect1, pVect2, qty_ptr);
 }
 
+#if defined(USE_SSE)
+static inline float ip_hsum128_ps(__m128 v) {
+    __m128 shuf = _mm_movehl_ps(v, v);
+    __m128 sums = _mm_add_ps(v, shuf);
+    shuf = _mm_shuffle_ps(sums, sums, 1);
+    return _mm_cvtss_f32(_mm_add_ss(sums, shuf));
+}
+#endif
+
+#if defined(USE_AVX)
+static inline float ip_hsum256_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    return ip_hsum128_ps(_mm_add_ps(lo, hi));
+}
+#endif
+
 #if defined(USE_AVX)
 
 // Favor using AVX if available.
 static float
 InnerProductSIMD4ExtAVX(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
-    float PORTABLE_ALIGN32 TmpRes[8];
-    float *pVect1 = (float *) pVect1v;
-    float *pVect2 = (float *) pVect2v;
+    const float *pVect1 = (const float *) pVect1v;
+    const float *pVect2 = (const float *) pVect2v;
     size_t qty = *((size_t *) qty_ptr);
 
-    size_t qty16 = qty / 16;
-    size_t qty4 = qty / 4;
+    size_t qty32 = qty >> 5;
+    size_t qty16 = qty >> 4;
+    size_t qty4 = qty >> 2;
 
-    const float *pEnd1 = pVect1 + 16 * qty16;
-    const float *pEnd2 = pVect1 + 4 * qty4;
+    const float *pEnd32 = pVect1 + (qty32 << 5);
+    const float *pEnd16 = pVect1 + (qty16 << 4);
+    const float *pEnd4 = pVect1 + (qty4 << 2);
 
-    __m256 sum256 = _mm256_set1_ps(0);
+    __m256 sum0 = _mm256_setzero_ps();
+    __m256 sum1 = _mm256_setzero_ps();
+    __m256 sum2 = _mm256_setzero_ps();
+    __m256 sum3 = _mm256_setzero_ps();
 
-    while (pVect1 < pEnd1) {
-        //_mm_prefetch((char*)(pVect2 + 16), _MM_HINT_T0);
-
-        __m256 v1 = _mm256_loadu_ps(pVect1);
-        pVect1 += 8;
-        __m256 v2 = _mm256_loadu_ps(pVect2);
-        pVect2 += 8;
-        sum256 = _mm256_add_ps(sum256, _mm256_mul_ps(v1, v2));
-
-        v1 = _mm256_loadu_ps(pVect1);
-        pVect1 += 8;
-        v2 = _mm256_loadu_ps(pVect2);
-        pVect2 += 8;
-        sum256 = _mm256_add_ps(sum256, _mm256_mul_ps(v1, v2));
+    while (pVect1 < pEnd32) {
+        __m256 a0 = _mm256_loadu_ps(pVect1);
+        __m256 b0 = _mm256_loadu_ps(pVect2);
+        __m256 a1 = _mm256_loadu_ps(pVect1 + 8);
+        __m256 b1 = _mm256_loadu_ps(pVect2 + 8);
+        __m256 a2 = _mm256_loadu_ps(pVect1 + 16);
+        __m256 b2 = _mm256_loadu_ps(pVect2 + 16);
+        __m256 a3 = _mm256_loadu_ps(pVect1 + 24);
+        __m256 b3 = _mm256_loadu_ps(pVect2 + 24);
+        pVect1 += 32;
+        pVect2 += 32;
+#if defined(__FMA__)
+        sum0 = _mm256_fmadd_ps(a0, b0, sum0);
+        sum1 = _mm256_fmadd_ps(a1, b1, sum1);
+        sum2 = _mm256_fmadd_ps(a2, b2, sum2);
+        sum3 = _mm256_fmadd_ps(a3, b3, sum3);
+#else
+        sum0 = _mm256_add_ps(sum0, _mm256_mul_ps(a0, b0));
+        sum1 = _mm256_add_ps(sum1, _mm256_mul_ps(a1, b1));
+        sum2 = _mm256_add_ps(sum2, _mm256_mul_ps(a2, b2));
+        sum3 = _mm256_add_ps(sum3, _mm256_mul_ps(a3, b3));
+#endif
     }
 
-    __m128 v1, v2;
-    __m128 sum_prod = _mm_add_ps(_mm256_extractf128_ps(sum256, 0), _mm256_extractf128_ps(sum256, 1));
+    if (pVect1 < pEnd16) {
+        __m256 a0 = _mm256_loadu_ps(pVect1);
+        __m256 b0 = _mm256_loadu_ps(pVect2);
+        __m256 a1 = _mm256_loadu_ps(pVect1 + 8);
+        __m256 b1 = _mm256_loadu_ps(pVect2 + 8);
+        pVect1 += 16;
+        pVect2 += 16;
+#if defined(__FMA__)
+        sum0 = _mm256_fmadd_ps(a0, b0, sum0);
+        sum1 = _mm256_fmadd_ps(a1, b1, sum1);
+#else
+        sum0 = _mm256_add_ps(sum0, _mm256_mul_ps(a0, b0));
+        sum1 = _mm256_add_ps(sum1, _mm256_mul_ps(a1, b1));
+#endif
+    }
 
-    while (pVect1 < pEnd2) {
-        v1 = _mm_loadu_ps(pVect1);
+    __m256 sum256 = _mm256_add_ps(_mm256_add_ps(sum0, sum1), _mm256_add_ps(sum2, sum3));
+    __m128 sum_prod = _mm_add_ps(_mm256_castps256_ps128(sum256), _mm256_extractf128_ps(sum256, 1));
+
+    while (pVect1 < pEnd4) {
+        __m128 v1 = _mm_loadu_ps(pVect1);
+        __m128 v2 = _mm_loadu_ps(pVect2);
         pVect1 += 4;
-        v2 = _mm_loadu_ps(pVect2);
         pVect2 += 4;
+#if defined(__FMA__)
+        sum_prod = _mm_fmadd_ps(v1, v2, sum_prod);
+#else
         sum_prod = _mm_add_ps(sum_prod, _mm_mul_ps(v1, v2));
+#endif
     }
 
-    _mm_store_ps(TmpRes, sum_prod);
-    float sum = TmpRes[0] + TmpRes[1] + TmpRes[2] + TmpRes[3];
-    return sum;
+    return ip_hsum128_ps(sum_prod);
 }
 
 static float
@@ -79,58 +126,49 @@ InnerProductDistanceSIMD4ExtAVX(const void *pVect1v, const void *pVect2v, const 
 
 static float
 InnerProductSIMD4ExtSSE(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
-    float PORTABLE_ALIGN32 TmpRes[8];
-    float *pVect1 = (float *) pVect1v;
-    float *pVect2 = (float *) pVect2v;
+    const float *pVect1 = (const float *) pVect1v;
+    const float *pVect2 = (const float *) pVect2v;
     size_t qty = *((size_t *) qty_ptr);
 
-    size_t qty16 = qty / 16;
-    size_t qty4 = qty / 4;
+    size_t qty16 = qty >> 4;
+    size_t qty4 = qty >> 2;
 
-    const float *pEnd1 = pVect1 + 16 * qty16;
-    const float *pEnd2 = pVect1 + 4 * qty4;
+    const float *pEnd1 = pVect1 + (qty16 << 4);
+    const float *pEnd2 = pVect1 + (qty4 << 2);
 
-    __m128 v1, v2;
-    __m128 sum_prod = _mm_set1_ps(0);
+    __m128 sum0 = _mm_setzero_ps();
+    __m128 sum1 = _mm_setzero_ps();
+    __m128 sum2 = _mm_setzero_ps();
+    __m128 sum3 = _mm_setzero_ps();
 
     while (pVect1 < pEnd1) {
-        v1 = _mm_loadu_ps(pVect1);
-        pVect1 += 4;
-        v2 = _mm_loadu_ps(pVect2);
-        pVect2 += 4;
-        sum_prod = _mm_add_ps(sum_prod, _mm_mul_ps(v1, v2));
-
-        v1 = _mm_loadu_ps(pVect1);
-        pVect1 += 4;
-        v2 = _mm_loadu_ps(pVect2);
-        pVect2 += 4;
-        sum_prod = _mm_add_ps(sum_prod, _mm_mul_ps(v1, v2));
-
-        v1 = _mm_loadu_ps(pVect1);
-        pVect1 += 4;
-        v2 = _mm_loadu_ps(pVect2);
-        pVect2 += 4;
-        sum_prod = _mm_add_ps(sum_prod, _mm_mul_ps(v1, v2));
-
-        v1 = _mm_loadu_ps(pVect1);
-        pVect1 += 4;
-        v2 = _mm_loadu_ps(pVect2);
-        pVect2 += 4;
-        sum_prod = _mm_add_ps(sum_prod, _mm_mul_ps(v1, v2));
+        __m128 a0 = _mm_loadu_ps(pVect1);
+        __m128 b0 = _mm_loadu_ps(pVect2);
+        __m128 a1 = _mm_loadu_ps(pVect1 + 4);
+        __m128 b1 = _mm_loadu_ps(pVect2 + 4);
+        __m128 a2 = _mm_loadu_ps(pVect1 + 8);
+        __m128 b2 = _mm_loadu_ps(pVect2 + 8);
+        __m128 a3 = _mm_loadu_ps(pVect1 + 12);
+        __m128 b3 = _mm_loadu_ps(pVect2 + 12);
+        pVect1 += 16;
+        pVect2 += 16;
+        sum0 = _mm_add_ps(sum0, _mm_mul_ps(a0, b0));
+        sum1 = _mm_add_ps(sum1, _mm_mul_ps(a1, b1));
+        sum2 = _mm_add_ps(sum2, _mm_mul_ps(a2, b2));
+        sum3 = _mm_add_ps(sum3, _mm_mul_ps(a3, b3));
     }
+
+    __m128 sum_prod = _mm_add_ps(_mm_add_ps(sum0, sum1), _mm_add_ps(sum2, sum3));
 
     while (pVect1 < pEnd2) {
-        v1 = _mm_loadu_ps(pVect1);
+        __m128 v1 = _mm_loadu_ps(pVect1);
+        __m128 v2 = _mm_loadu_ps(pVect2);
         pVect1 += 4;
-        v2 = _mm_loadu_ps(pVect2);
         pVect2 += 4;
         sum_prod = _mm_add_ps(sum_prod, _mm_mul_ps(v1, v2));
     }
 
-    _mm_store_ps(TmpRes, sum_prod);
-    float sum = TmpRes[0] + TmpRes[1] + TmpRes[2] + TmpRes[3];
-
-    return sum;
+    return ip_hsum128_ps(sum_prod);
 }
 
 static float
@@ -145,46 +183,39 @@ InnerProductDistanceSIMD4ExtSSE(const void *pVect1v, const void *pVect2v, const 
 
 static float
 InnerProductSIMD16ExtAVX512(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
-    float PORTABLE_ALIGN64 TmpRes[16];
-    float *pVect1 = (float *) pVect1v;
-    float *pVect2 = (float *) pVect2v;
+    const float *pVect1 = (const float *) pVect1v;
+    const float *pVect2 = (const float *) pVect2v;
     size_t qty = *((size_t *) qty_ptr);
 
-    size_t qty16 = qty / 16;
+    size_t qty16 = qty >> 4;
+    const float *pEnd1 = pVect1 + (qty16 << 4);
 
+    __m512 sum0 = _mm512_setzero_ps();
+    __m512 sum1 = _mm512_setzero_ps();
+    __m512 sum2 = _mm512_setzero_ps();
+    __m512 sum3 = _mm512_setzero_ps();
 
-    const float *pEnd1 = pVect1 + 16 * qty16;
+    size_t loop = qty16 >> 2;
 
-    __m512 sum512 = _mm512_set1_ps(0);
-
-    size_t loop = qty16 / 4;
-    
     while (loop--) {
         __m512 v1 = _mm512_loadu_ps(pVect1);
         __m512 v2 = _mm512_loadu_ps(pVect2);
-        pVect1 += 16;
-        pVect2 += 16;
+        __m512 v3 = _mm512_loadu_ps(pVect1 + 16);
+        __m512 v4 = _mm512_loadu_ps(pVect2 + 16);
+        __m512 v5 = _mm512_loadu_ps(pVect1 + 32);
+        __m512 v6 = _mm512_loadu_ps(pVect2 + 32);
+        __m512 v7 = _mm512_loadu_ps(pVect1 + 48);
+        __m512 v8 = _mm512_loadu_ps(pVect2 + 48);
+        pVect1 += 64;
+        pVect2 += 64;
 
-        __m512 v3 = _mm512_loadu_ps(pVect1);
-        __m512 v4 = _mm512_loadu_ps(pVect2);
-        pVect1 += 16;
-        pVect2 += 16;
-
-        __m512 v5 = _mm512_loadu_ps(pVect1);
-        __m512 v6 = _mm512_loadu_ps(pVect2);
-        pVect1 += 16;
-        pVect2 += 16;
-
-        __m512 v7 = _mm512_loadu_ps(pVect1);
-        __m512 v8 = _mm512_loadu_ps(pVect2);
-        pVect1 += 16;
-        pVect2 += 16;
-
-        sum512 = _mm512_fmadd_ps(v1, v2, sum512);
-        sum512 = _mm512_fmadd_ps(v3, v4, sum512);
-        sum512 = _mm512_fmadd_ps(v5, v6, sum512);
-        sum512 = _mm512_fmadd_ps(v7, v8, sum512);
+        sum0 = _mm512_fmadd_ps(v1, v2, sum0);
+        sum1 = _mm512_fmadd_ps(v3, v4, sum1);
+        sum2 = _mm512_fmadd_ps(v5, v6, sum2);
+        sum3 = _mm512_fmadd_ps(v7, v8, sum3);
     }
+
+    __m512 sum512 = _mm512_add_ps(_mm512_add_ps(sum0, sum1), _mm512_add_ps(sum2, sum3));
 
     while (pVect1 < pEnd1) {
         __m512 v1 = _mm512_loadu_ps(pVect1);
@@ -194,8 +225,7 @@ InnerProductSIMD16ExtAVX512(const void *pVect1v, const void *pVect2v, const void
         sum512 = _mm512_fmadd_ps(v1, v2, sum512);
     }
 
-    float sum = _mm512_reduce_add_ps(sum512);
-    return sum;
+    return _mm512_reduce_add_ps(sum512);
 }
 
 static float
@@ -209,38 +239,61 @@ InnerProductDistanceSIMD16ExtAVX512(const void *pVect1v, const void *pVect2v, co
 
 static float
 InnerProductSIMD16ExtAVX(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
-    float PORTABLE_ALIGN32 TmpRes[8];
-    float *pVect1 = (float *) pVect1v;
-    float *pVect2 = (float *) pVect2v;
+    const float *pVect1 = (const float *) pVect1v;
+    const float *pVect2 = (const float *) pVect2v;
     size_t qty = *((size_t *) qty_ptr);
 
-    size_t qty16 = qty / 16;
+    size_t qty16 = qty >> 4;
+    size_t qty32 = qty16 >> 1;
 
+    const float *pEnd32 = pVect1 + (qty32 << 5);
+    const float *pEnd16 = pVect1 + (qty16 << 4);
 
-    const float *pEnd1 = pVect1 + 16 * qty16;
+    __m256 sum0 = _mm256_setzero_ps();
+    __m256 sum1 = _mm256_setzero_ps();
+    __m256 sum2 = _mm256_setzero_ps();
+    __m256 sum3 = _mm256_setzero_ps();
 
-    __m256 sum256 = _mm256_set1_ps(0);
-
-    while (pVect1 < pEnd1) {
-        //_mm_prefetch((char*)(pVect2 + 16), _MM_HINT_T0);
-
-        __m256 v1 = _mm256_loadu_ps(pVect1);
-        pVect1 += 8;
-        __m256 v2 = _mm256_loadu_ps(pVect2);
-        pVect2 += 8;
-        sum256 = _mm256_add_ps(sum256, _mm256_mul_ps(v1, v2));
-
-        v1 = _mm256_loadu_ps(pVect1);
-        pVect1 += 8;
-        v2 = _mm256_loadu_ps(pVect2);
-        pVect2 += 8;
-        sum256 = _mm256_add_ps(sum256, _mm256_mul_ps(v1, v2));
+    while (pVect1 < pEnd32) {
+        __m256 a0 = _mm256_loadu_ps(pVect1);
+        __m256 b0 = _mm256_loadu_ps(pVect2);
+        __m256 a1 = _mm256_loadu_ps(pVect1 + 8);
+        __m256 b1 = _mm256_loadu_ps(pVect2 + 8);
+        __m256 a2 = _mm256_loadu_ps(pVect1 + 16);
+        __m256 b2 = _mm256_loadu_ps(pVect2 + 16);
+        __m256 a3 = _mm256_loadu_ps(pVect1 + 24);
+        __m256 b3 = _mm256_loadu_ps(pVect2 + 24);
+        pVect1 += 32;
+        pVect2 += 32;
+#if defined(__FMA__)
+        sum0 = _mm256_fmadd_ps(a0, b0, sum0);
+        sum1 = _mm256_fmadd_ps(a1, b1, sum1);
+        sum2 = _mm256_fmadd_ps(a2, b2, sum2);
+        sum3 = _mm256_fmadd_ps(a3, b3, sum3);
+#else
+        sum0 = _mm256_add_ps(sum0, _mm256_mul_ps(a0, b0));
+        sum1 = _mm256_add_ps(sum1, _mm256_mul_ps(a1, b1));
+        sum2 = _mm256_add_ps(sum2, _mm256_mul_ps(a2, b2));
+        sum3 = _mm256_add_ps(sum3, _mm256_mul_ps(a3, b3));
+#endif
     }
 
-    _mm256_store_ps(TmpRes, sum256);
-    float sum = TmpRes[0] + TmpRes[1] + TmpRes[2] + TmpRes[3] + TmpRes[4] + TmpRes[5] + TmpRes[6] + TmpRes[7];
+    if (pVect1 < pEnd16) {
+        __m256 a0 = _mm256_loadu_ps(pVect1);
+        __m256 b0 = _mm256_loadu_ps(pVect2);
+        __m256 a1 = _mm256_loadu_ps(pVect1 + 8);
+        __m256 b1 = _mm256_loadu_ps(pVect2 + 8);
+#if defined(__FMA__)
+        sum0 = _mm256_fmadd_ps(a0, b0, sum0);
+        sum1 = _mm256_fmadd_ps(a1, b1, sum1);
+#else
+        sum0 = _mm256_add_ps(sum0, _mm256_mul_ps(a0, b0));
+        sum1 = _mm256_add_ps(sum1, _mm256_mul_ps(a1, b1));
+#endif
+    }
 
-    return sum;
+    __m256 sum256 = _mm256_add_ps(_mm256_add_ps(sum0, sum1), _mm256_add_ps(sum2, sum3));
+    return ip_hsum256_ps(sum256);
 }
 
 static float
@@ -254,47 +307,37 @@ InnerProductDistanceSIMD16ExtAVX(const void *pVect1v, const void *pVect2v, const
 
 static float
 InnerProductSIMD16ExtSSE(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
-    float PORTABLE_ALIGN32 TmpRes[8];
-    float *pVect1 = (float *) pVect1v;
-    float *pVect2 = (float *) pVect2v;
+    const float *pVect1 = (const float *) pVect1v;
+    const float *pVect2 = (const float *) pVect2v;
     size_t qty = *((size_t *) qty_ptr);
 
-    size_t qty16 = qty / 16;
+    size_t qty16 = qty >> 4;
+    const float *pEnd1 = pVect1 + (qty16 << 4);
 
-    const float *pEnd1 = pVect1 + 16 * qty16;
-
-    __m128 v1, v2;
-    __m128 sum_prod = _mm_set1_ps(0);
+    __m128 sum0 = _mm_setzero_ps();
+    __m128 sum1 = _mm_setzero_ps();
+    __m128 sum2 = _mm_setzero_ps();
+    __m128 sum3 = _mm_setzero_ps();
 
     while (pVect1 < pEnd1) {
-        v1 = _mm_loadu_ps(pVect1);
-        pVect1 += 4;
-        v2 = _mm_loadu_ps(pVect2);
-        pVect2 += 4;
-        sum_prod = _mm_add_ps(sum_prod, _mm_mul_ps(v1, v2));
-
-        v1 = _mm_loadu_ps(pVect1);
-        pVect1 += 4;
-        v2 = _mm_loadu_ps(pVect2);
-        pVect2 += 4;
-        sum_prod = _mm_add_ps(sum_prod, _mm_mul_ps(v1, v2));
-
-        v1 = _mm_loadu_ps(pVect1);
-        pVect1 += 4;
-        v2 = _mm_loadu_ps(pVect2);
-        pVect2 += 4;
-        sum_prod = _mm_add_ps(sum_prod, _mm_mul_ps(v1, v2));
-
-        v1 = _mm_loadu_ps(pVect1);
-        pVect1 += 4;
-        v2 = _mm_loadu_ps(pVect2);
-        pVect2 += 4;
-        sum_prod = _mm_add_ps(sum_prod, _mm_mul_ps(v1, v2));
+        __m128 a0 = _mm_loadu_ps(pVect1);
+        __m128 b0 = _mm_loadu_ps(pVect2);
+        __m128 a1 = _mm_loadu_ps(pVect1 + 4);
+        __m128 b1 = _mm_loadu_ps(pVect2 + 4);
+        __m128 a2 = _mm_loadu_ps(pVect1 + 8);
+        __m128 b2 = _mm_loadu_ps(pVect2 + 8);
+        __m128 a3 = _mm_loadu_ps(pVect1 + 12);
+        __m128 b3 = _mm_loadu_ps(pVect2 + 12);
+        pVect1 += 16;
+        pVect2 += 16;
+        sum0 = _mm_add_ps(sum0, _mm_mul_ps(a0, b0));
+        sum1 = _mm_add_ps(sum1, _mm_mul_ps(a1, b1));
+        sum2 = _mm_add_ps(sum2, _mm_mul_ps(a2, b2));
+        sum3 = _mm_add_ps(sum3, _mm_mul_ps(a3, b3));
     }
-    _mm_store_ps(TmpRes, sum_prod);
-    float sum = TmpRes[0] + TmpRes[1] + TmpRes[2] + TmpRes[3];
 
-    return sum;
+    __m128 sum_prod = _mm_add_ps(_mm_add_ps(sum0, sum1), _mm_add_ps(sum2, sum3));
+    return ip_hsum128_ps(sum_prod);
 }
 
 static float
