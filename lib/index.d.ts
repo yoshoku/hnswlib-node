@@ -239,6 +239,25 @@ export class HierarchicalNSW {
    */
   addPoint(point: number[], label: number, replaceDeleted?: boolean): void;
   /**
+   * adds multiple datum points to the search index in parallel using native threads.
+   * The datum points and labels are copied before the method returns, so the given arrays can be reused.
+   * Do not resize, search, delete, or save the index until the returned promise is settled,
+   * as these operations are not thread-safe with the insertion.
+   *
+   * ```typescript
+   * const points = new Float32Array([0, 1, 2, 3, 4, 1, 2, 3, 4, 5]);
+   * const labels = new Uint32Array([0, 1]);
+   * await index.addPoints(points, labels);
+   * ```
+   *
+   * @param {Float32Array} points The datum points to be added, flattened in row-major order (labels.length * numDimensions).
+   * @param {Uint32Array} labels The indices of the datum points to be added.
+   * @param {boolean} replaceDeleted The flag to replace deleted elements (default: false).
+   * @param {number} numThreads The number of threads to use (default: 0, which means the number of hardware threads; larger values are capped to it).
+   * @return {Promise<boolean>}
+   */
+  addPoints(points: Float32Array, labels: Uint32Array, replaceDeleted?: boolean, numThreads?: number): Promise<boolean>;
+  /**
    * marks the element as deleted. The marked element does not appear on the search result.
    * @param {number} label The index of the datum point to be marked.
    */
